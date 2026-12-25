@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Python 在线运行环境 v3.1</title>
+<title>Python 在线运行环境 v3.3</title>
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/theme/monokai.min.css">
 <style>
@@ -124,6 +124,7 @@ kbd{background:var(--panel2);border:1px solid var(--line);border-bottom-width:2p
     <option value="https://pypi.tuna.tsinghua.edu.cn/simple">清华镜像</option>
     <option value="https://mirrors.aliyun.com/pypi/simple">阿里云镜像</option>
   </select>
+  <button id="undoBtn" title="撤销上一步编辑（Ctrl+Z / ⌘+Z）">↶ 撤回</button>
   <button id="fileBtn">📂 打开 .py</button>
   <button id="saveBtn">💾 下载 .py</button>
   <button id="restartBtn" title="重启内核，清空所有变量">⟳ 重启</button>
@@ -479,7 +480,17 @@ function buildEditor() {
   if (saved !== null) setCode(saved);
 }
 const getCode = () => (editor ? editor.getValue() : $("#code").value);
-const setCode = (v) => (editor ? editor.setValue(v) : ($("#code").value = v));
+/* 不用 setValue()：它会清空撤销历史，选个示例就把自己写的代码弄丢了。
+   replaceRange 覆盖全篇是一次可撤销操作，Ctrl+Z 能整段还原 */
+const setCode = (v) => {
+  if (!editor) { $("#code").value = v; return; }
+  const lastLine = editor.lastLine();
+  editor.replaceRange(
+    v,
+    { line: 0, ch: 0 },
+    { line: lastLine, ch: editor.getLine(lastLine).length },
+  );
+};
 
 /* 一行 = 一个块级 .o-line：不依赖 white-space 是否被浏览器正确应用，
    print() 的自动换行、字符串里的显式 \n 与空行都能稳定显示。
@@ -623,7 +634,10 @@ async function preloadRuntime(indexURL) {
     const infos = await Promise.all(PRELOAD.map(async (f) => {
       try {
         const h = await fetch(indexURL + f, { method: "HEAD", mode: "cors", cache: "no-store", signal: ac.signal });
-        return { f: f, len: h.ok ? (+h.headers.get("content-length") || 0) : 0 };
+        /* content-length 是压缩后的传输体积，GET 读出的是解压后字节；
+           带 Content-Encoding 的长度不可信，按「未知」处理，否则已下载会超过总大小 */
+        const len = h.ok && !h.headers.get("content-encoding") ? (+h.headers.get("content-length") || 0) : 0;
+        return { f: f, len: len };
       } catch (e) { return { f: f, len: 0 }; }
     }));
     const total = infos.reduce((a, b) => a + b.len, 0);
@@ -637,8 +651,9 @@ async function preloadRuntime(indexURL) {
         const r = await reader.read();
         if (r.done) break;
         done += r.value.byteLength || 0;
-        setLoad(total ? (done / total) * 100 : -1,
-          total ? "正在下载运行时… " + mb(done) + " / " + mb(total) : "正在下载运行时… " + mb(done));
+        /* 兜底钳制：个别文件长度未知时 done 仍可能超过 total，显示上绝不越界 */
+        setLoad(total ? Math.min(99, (done / total) * 100) : -1,
+          total ? "正在下载运行时… " + mb(Math.min(done, total)) + " / " + mb(total) : "正在下载运行时… " + mb(done));
       }
     }
     setLoad(100, "运行时下载完成，正在初始化 Python…");
@@ -736,6 +751,16 @@ function spawnWorker(indexURL) {
 
 async function boot() {
   buildEditor();
+  /* 恢复上次的主题与字号，刷新后不再复位 */
+  if (localStorage.getItem("pyide.theme") === "light") {
+    document.documentElement.setAttribute("data-theme", "light");
+    if (editor) editor.setOption("theme", "default");
+  }
+  const savedFont = localStorage.getItem("pyide.fontsize");
+  if (savedFont && $("#fontSel").querySelector('option[value="' + savedFont + '"]')) {
+    $("#fontSel").value = savedFont;
+    applyFontSize(savedFont);
+  }
   if (HAS_SAB) { $("#prefillRow").classList.add("hidden"); }
   else { $("#liveRow").classList.add("hidden"); $("#prefillRow").classList.remove("hidden"); }
   $("#skipPreload").checked = localStorage.getItem("pyide.skipPreload") === "1";
@@ -793,7 +818,14 @@ function sendStdin(text, eof) {
   if (eof) { Atomics.store(stdinCtrl, 0, 2); }
   else {
     const bytes = new TextEncoder().encode(text);
-    const n = Math.min(bytes.length, 8192 - 1);
+    let n = Math.min(bytes.length, 8192 - 1);
+    // 别把多字节字符（如中文）截成两半：回退到该字符起点并整块丢弃
+    let i = n - 1;
+    while (i >= 0 && (bytes[i] & 0xc0) === 0x80) i--;
+    if (i >= 0 && bytes[i] >= 0xc0) {
+      const need = bytes[i] >= 0xf0 ? 4 : (bytes[i] >= 0xe0 ? 3 : 2);
+      if (i + need > n) n = i;
+    }
     stdinBytes.set(bytes.subarray(0, n), 16);
     Atomics.store(stdinCtrl, 1, n);
     Atomics.store(stdinCtrl, 0, 1);
@@ -1050,6 +1082,7 @@ $("#themeBtn").addEventListener("click", () => {
   const light = document.documentElement.getAttribute("data-theme") === "light";
   document.documentElement.setAttribute("data-theme", light ? "" : "light");
   if (editor) editor.setOption("theme", light ? "monokai" : "default");
+  localStorage.setItem("pyide.theme", light ? "dark" : "light");
 });
 $("#setBtn").addEventListener("click", () => $("#settings").classList.toggle("open"));
 $("#sourceSel").addEventListener("change", (e) => {
@@ -1065,11 +1098,25 @@ $("#customUrl").addEventListener("change", (e) => {
 });
 $("#timeoutSel").addEventListener("change", (e) => localStorage.setItem("pyide.timeout", e.target.value));
 $("#skipPreload").addEventListener("change", (e) => localStorage.setItem("pyide.skipPreload", e.target.checked ? "1" : "0"));
-$("#fontSel").addEventListener("change", (e) => {
-  const size = e.target.value + "px";
+function applyFontSize(px) {
+  const size = px + "px";
   document.querySelectorAll(".CodeMirror").forEach((el) => (el.style.fontSize = size));
-  if (!editor) $("#fallbackEditor").style.fontSize = size;
+  const fb = $("#fallbackEditor");
+  if (!editor && fb) fb.style.fontSize = size;
+}
+$("#fontSel").addEventListener("change", (e) => {
+  applyFontSize(e.target.value);
+  localStorage.setItem("pyide.fontsize", e.target.value);
 });
+/* 撤销：CodeMirror 自己处理 Ctrl+Z，这里只补一个可见入口 */
+function undoEdit() {
+  if (editor) { editor.undo(); editor.focus(); return; }
+  const ta = document.getElementById("code");
+  if (!ta) return;
+  ta.focus();
+  try { document.execCommand("undo"); } catch (e) {}
+}
+$("#undoBtn").addEventListener("click", undoEdit);
 $("#mirror").value = localStorage.getItem("pyide.mirror") || "https://pypi.tuna.tsinghua.edu.cn/simple";
 $("#mirror").addEventListener("change", () => localStorage.setItem("pyide.mirror", $("#mirror").value));
 $("#saveBtn").addEventListener("click", () => {
